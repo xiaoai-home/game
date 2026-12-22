@@ -58,9 +58,7 @@
       <input type="file" id="file" accept="image/*">
     </div>
   </div>
-  <div class="card" id="gone" style="display:none">
-    <h1>已断连</h1>
-  </div>
+  <div id="gone" style="display:none"></div>
 </div>
 <script>
 "use strict";
@@ -124,7 +122,7 @@ async function decrypt(bytes){
 // ---------- app ----------
 const $=id=>document.getElementById(id);
 const hash=new URLSearchParams(location.hash.slice(1));
-let role=null,token=null,mqtt=null,closed=false,guestIn=false,chunks={};
+let role=null,token=null,mqtt=null,closed=false,guestIn=false,guestInChat=false,chunks={};
 function show(id){for(const x of["home","chat","gone"])$(x).style.display=x===id?(x==="chat"?"flex":"block"):"none"}
 function addMsg(html,me){
   const row=document.createElement("div");row.className="row"+(me?" me":"");
@@ -151,25 +149,52 @@ async function handle(obj){
     return;
   }
   if(obj.t==="sys"&&obj.v==="closed"){onClosed();return}
-  if(role==="guest"&&obj.t==="sys"&&obj.v==="open"){setStatus("聊天中");return}
+  if(role==="guest"&&obj.t==="sys"&&obj.v==="open"){guestInChat=true;revealGuest();setStatus("聊天中");return}
   if(role==="owner"&&obj.t==="sys"&&obj.v==="hello"){
     if(!guestIn){guestIn=true;setStatus("对方已进来");addSys("对方已进来")}
     await send({t:"sys",v:"open"},true);return;
   }
-  if(obj.t==="text")addMsg(escapeHtml(obj.v),false);
-  if(obj.t==="img")addMsg('<img src="'+obj.v+'">',false);
+  if(obj.t==="text"){if(role==="guest")guestInChat=true;addMsg(escapeHtml(obj.v),false)}
+  if(obj.t==="img"){if(role==="guest")guestInChat=true;addMsg('<img src="'+obj.v+'">',false)}
 }
 function escapeHtml(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function revealGuest(){
+  if(closed)return;
+  document.title="加密聊天";
+  document.body.style.background="";
+  $("app").style.display="flex";
+}
 function onClosed(){
   if(role==="owner")return;
-  closed=true;$("msgs").innerHTML="";chunks={};
+  const wasInChat=guestInChat;
+  closed=true;chunks={};
   if(mqtt)mqtt.close();
-  show("gone");
+  $("msgs").innerHTML="";
+  if(wasInChat){
+    // owner exited while guest was chatting: show only 已断连
+    document.title="加密聊天";
+    document.body.style.background="";
+    $("app").style.display="flex";
+    $("gone").innerHTML='<div class="card"><h1>已断连</h1></div>';
+    show("gone");
+  }else{
+    // reopening a dead link: blank, nothing at all
+    document.title="";
+    document.documentElement.style.background="#fff";
+    document.body.style.background="#fff";
+    document.body.innerHTML="";
+  }
 }
 async function start(r,tok){
-  role=r;token=tok;closed=false;guestIn=false;
+  role=r;token=tok;closed=false;guestIn=false;guestInChat=false;
   await setupCrypto(token);
   show("chat");$("msgs").innerHTML="";
+  if(role==="guest"){
+    document.title="";
+    document.body.style.background="#fff";
+    $("app").style.display="none";
+    setTimeout(revealGuest,2500);
+  }
   $("exitBtn").style.display=role==="owner"?"block":"none";
   setStatus("连接中…");
   const mine=roomTopic+"/"+(role==="owner"?"o":"g");
@@ -208,7 +233,7 @@ $("exitBtn").onclick=async()=>{
 };
 async function doSend(){
   const v=$("text").value.trim();if(!v||closed)return;
-  $("text").value="";addMsg(escapeHtml(v),true);
+  $("text").value="";if(role==="guest")guestInChat=true;addMsg(escapeHtml(v),true);
   await sendBig({t:"text",v});
 }
 $("sendBtn").onclick=doSend;
