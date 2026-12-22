@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>加密聊天</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%}
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:linear-gradient(160deg,#6a5cff,#00b8d9);display:flex;flex-direction:column}
+  #app{flex:1;display:flex;flex-direction:column;max-width:640px;width:100%;margin:0 auto;padding:12px;min-height:0}
+  .card{background:rgba(255,255,255,.95);border-radius:28px;padding:22px;text-align:center;margin:auto 0;box-shadow:0 10px 30px rgba(0,0,0,.18)}
+  .card h1{font-size:24px;color:#333;margin-bottom:10px}
+  .card p{color:#777;font-size:15px;line-height:1.6;margin-bottom:18px}
+  .btn{display:block;width:100%;border:none;border-radius:999px;padding:15px;font-size:17px;font-weight:600;color:#fff;background:linear-gradient(90deg,#6a5cff,#00b8d9);cursor:pointer}
+  .btn:active{opacity:.85}
+  .btn.gray{background:#eef0ff;color:#555;margin-top:10px}
+  #linkbox{display:none;margin-top:16px;background:#f2f4ff;border-radius:20px;padding:14px;word-break:break-all;font-size:13px;color:#444;text-align:left;line-height:1.5}
+  #chat{display:none;flex:1;flex-direction:column;min-height:0}
+  #topbar{display:flex;align-items:center;gap:10px;padding:4px 2px 10px}
+  #status{flex:1;color:#fff;font-size:15px;font-weight:600;text-align:center}
+  #exitBtn{display:none;border:none;border-radius:999px;padding:9px 18px;font-size:15px;font-weight:600;color:#6a5cff;background:#fff;cursor:pointer}
+  #msgs{flex:1;overflow-y:auto;background:rgba(255,255,255,.92);border-radius:28px;padding:16px;min-height:0}
+  .row{display:flex;margin-bottom:12px}
+  .row.me{justify-content:flex-end}
+  .bubble{max-width:78%;padding:11px 15px;border-radius:22px;font-size:16px;line-height:1.5;word-break:break-word;background:#eef0ff;color:#222;border-bottom-left-radius:8px}
+  .row.me .bubble{background:linear-gradient(90deg,#6a5cff,#00b8d9);color:#fff;border-bottom-left-radius:22px;border-bottom-right-radius:8px}
+  .bubble img{max-width:100%;border-radius:16px;display:block}
+  .sys{text-align:center;color:#999;font-size:13px;margin:10px 0}
+  #inputbar{display:flex;gap:9px;padding-top:11px;align-items:center}
+  #text{flex:1;border:none;border-radius:999px;padding:14px 18px;font-size:16px;outline:none;min-width:0}
+  .round{flex:none;width:50px;height:50px;border:none;border-radius:50%;font-size:21px;cursor:pointer;background:#fff;color:#6a5cff;display:flex;align-items:center;justify-content:center}
+  #sendBtn{width:auto;border-radius:999px;padding:0 22px;font-size:16px;font-weight:600;color:#fff;background:linear-gradient(90deg,#6a5cff,#00b8d9)}
+  #file{display:none}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="card" id="home">
+    <h1>加密聊天</h1>
+    <p id="homeText">点下面新建一个聊天，把链接发给对方，对方点开就能聊。</p>
+    <button class="btn" id="newBtn">新建聊天</button>
+    <div id="linkbox"></div>
+    <button class="btn gray" id="copyBtn" style="display:none">复制链接</button>
+    <button class="btn gray" id="enterBtn" style="display:none">进入聊天</button>
+  </div>
+  <div id="chat">
+    <div id="topbar">
+      <div style="width:74px"></div>
+      <div id="status">连接中…</div>
+      <div style="width:74px;text-align:right"><button id="exitBtn">退出</button></div>
+    </div>
+    <div id="msgs"></div>
+    <div id="inputbar">
+      <button class="round" id="imgBtn" title="发图片">＋</button>
+      <input id="text" placeholder="打字…" autocomplete="off">
+      <button class="round" id="sendBtn">发送</button>
+      <input type="file" id="file" accept="image/*">
+    </div>
+  </div>
+  <div class="card" id="gone" style="display:none">
+    <h1>已断连</h1>
+    <p>这个聊天已经结束，记录已删除，链接打不开了。</p>
+  </div>
+</div>
+<script>
+"use strict";
+// ---------- minimal MQTT 3.1.1 over WebSocket ----------
+const BROKERS=["wss://broker.emqx.io:8084/mqtt"];
+function encLen(n){const b=[];do{let d=n%128;n=Math.floor(n/128);if(n>0)d|=0x80;b.push(d)}while(n>0);return b}
+function encStr(s){const e=new TextEncoder().encode(s);return[e.length>>8,e.length&255,...e]}
+function pkt(type,flags,payload){return new Uint8Array([type<<4|flags,...encLen(payload.length),...payload])}
+class Mqtt{
+  constructor(onMsg,onState){this.onMsg=onMsg;this.onState=onState;this.pid=1;this.dead=false}
+  connect(){
+    const ws=new WebSocket(BROKERS[0],"mqtt");ws.binaryType="arraybuffer";this.ws=ws;
+    ws.onopen=()=>{ws.send(pkt(1,0,[...encStr("MQTT"),4,2,0,50,...encStr("c"+Math.random().toString(36).slice(2,12))]))};
+    ws.onmessage=ev=>{this.feed(new Uint8Array(ev.data))};
+    ws.onclose=()=>{clearInterval(this.ping);if(!this.dead){this.onState(false);setTimeout(()=>{if(!this.dead)this.connect()},2000)}};
+    ws.onerror=()=>{try{ws.close()}catch(e){}};
+  }
+  feed(buf){
+    let i=0;
+    while(i<buf.length){
+      const type=buf[i]>>4;let len=0,shift=0,j=i+1;
+      while(true){const d=buf[j++];len|=(d&127)<<shift;shift+=7;if(!(d&128))break}
+      const body=buf.slice(j,j+len);i=j+len;
+      if(type===2){ // CONNACK
+        this.onState(true);
+        for(const t of this.topics||[])this.sub(t);
+        clearInterval(this.ping);this.ping=setInterval(()=>{if(this.ws.readyState===1)this.ws.send(pkt(12,0,[]))},25000);
+        if(this.onReady)this.onReady();
+      }else if(type===3){ // PUBLISH
+        const tl=(body[0]<<8)|body[1];
+        const topic=new TextDecoder().decode(body.slice(2,2+tl));
+        this.onMsg(topic,body.slice(2+tl));
+      }
+    }
+  }
+  sub(topic){const id=this.pid++%65535+1;this.ws.send(pkt(8,2,[id>>8,id&255,...encStr(topic),0]))}
+  pub(topic,payload,retain){if(this.ws&&this.ws.readyState===1)this.ws.send(pkt(3,retain?1:0,[...encStr(topic),...payload]))}
+  close(){this.dead=true;clearInterval(this.ping);try{this.ws.close()}catch(e){}}
+}
+// ---------- crypto ----------
+const te=new TextEncoder(),td=new TextDecoder();
+function b64u(bytes){let s="";for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"")}
+function unb64u(s){s=s.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";const bin=atob(s);const out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out}
+async function sha256(bytes){return new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))}
+let aesKey=null,roomTopic=null;
+async function setupCrypto(token){
+  const raw=unb64u(token);
+  aesKey=await crypto.subtle.importKey("raw",await sha256(raw),"AES-GCM",false,["encrypt","decrypt"]);
+  const h=await sha256(te.encode("topic:"+token));
+  roomTopic="xiaoai-chat/"+[...h.slice(0,16)].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function encrypt(obj){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ct=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv},aesKey,te.encode(JSON.stringify(obj))));
+  const out=new Uint8Array(12+ct.length);out.set(iv);out.set(ct,12);return out;
+}
+async function decrypt(bytes){
+  const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12)},aesKey,bytes.slice(12));
+  return JSON.parse(td.decode(pt));
+}
+// ---------- app ----------
+const $=id=>document.getElementById(id);
+const hash=new URLSearchParams(location.hash.slice(1));
+let role=null,token=null,mqtt=null,closed=false,guestIn=false,chunks={};
+function show(id){for(const x of["home","chat","gone"])$(x).style.display=x===id?(x==="chat"?"flex":"block"):"none"}
+function addMsg(html,me){
+  const row=document.createElement("div");row.className="row"+(me?" me":"");
+  const b=document.createElement("div");b.className="bubble";b.innerHTML=html;row.appendChild(b);
+  $("msgs").appendChild(row);$("msgs").scrollTop=$("msgs").scrollHeight;
+}
+function addSys(t){const d=document.createElement("div");d.className="sys";d.textContent=t;$("msgs").appendChild(d);$("msgs").scrollTop=$("msgs").scrollHeight}
+function setStatus(t){$("status").textContent=t}
+async function send(obj,retain){
+  const payload=await encrypt(obj);
+  mqtt.pub(roomTopic+"/"+(role==="owner"?"o":"g"),payload,!!retain);
+}
+async function sendBig(obj){
+  const s=JSON.stringify(obj);
+  if(s.length<60000){await send(obj);return}
+  const id=Math.random().toString(36).slice(2,10),n=Math.ceil(s.length/60000);
+  for(let i=0;i<n;i++)await send({t:"chunk",id,i,n,data:s.slice(i*60000,(i+1)*60000)});
+}
+async function handle(obj){
+  if(obj.t==="chunk"){
+    const c=chunks[obj.id]||(chunks[obj.id]={n:obj.n,parts:{},got:0});
+    if(!(obj.i in c.parts)){c.parts[obj.i]=obj.data;c.got++}
+    if(c.got===c.n){delete chunks[obj.id];let s="";for(let i=0;i<c.n;i++)s+=c.parts[i];await handle(JSON.parse(s))}
+    return;
+  }
+  if(obj.t==="sys"&&obj.v==="closed"){onClosed();return}
+  if(role==="guest"&&obj.t==="sys"&&obj.v==="open"){setStatus("聊天中");return}
+  if(role==="owner"&&obj.t==="sys"&&obj.v==="hello"){
+    if(!guestIn){guestIn=true;setStatus("对方已进来");addSys("对方已进来")}
+    await send({t:"sys",v:"open"},true);return;
+  }
+  if(obj.t==="text")addMsg(escapeHtml(obj.v),false);
+  if(obj.t==="img")addMsg('<img src="'+obj.v+'">',false);
+}
+function escapeHtml(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function onClosed(){
+  if(role==="owner")return;
+  closed=true;$("msgs").innerHTML="";chunks={};
+  if(mqtt)mqtt.close();
+  show("gone");
+}
+async function start(r,tok){
+  role=r;token=tok;closed=false;guestIn=false;
+  await setupCrypto(token);
+  show("chat");$("msgs").innerHTML="";
+  $("exitBtn").style.display=role==="owner"?"block":"none";
+  setStatus("连接中…");
+  const mine=roomTopic+"/"+(role==="owner"?"o":"g");
+  const theirs=roomTopic+"/"+(role==="owner"?"g":"o");
+  mqtt=new Mqtt(async(topic,payload)=>{
+    if(topic===mine||closed)return;
+    try{await handle(await decrypt(payload))}catch(e){}
+  },up=>{if(!closed)setStatus(up?(role==="owner"?(guestIn?"对方已进来":"等对方进来…"):"聊天中"):"重连中…")});
+  mqtt.topics=[theirs];
+  mqtt.onReady=async()=>{
+    if(role==="owner")await send({t:"sys",v:"open"},true);
+    else await send({t:"sys",v:"hello"});
+  };
+  mqtt.connect();
+}
+$("newBtn").onclick=async()=>{
+  const tok=b64u(crypto.getRandomValues(new Uint8Array(16)));
+  sessionStorage.setItem("ownerToken",tok);
+  const link=location.origin+location.pathname+"#r="+tok;
+  $("linkbox").textContent=link;$("linkbox").style.display="block";
+  $("copyBtn").style.display="block";$("enterBtn").style.display="block";
+  $("homeText").textContent="把下面链接发给对方，对方点开就能聊，不用输任何东西。你点进入聊天后等他进来。";
+  $("copyBtn").onclick=async()=>{try{await navigator.clipboard.writeText(link);$("copyBtn").textContent="已复制"}catch(e){prompt("复制链接",link)}};
+  $("enterBtn").onclick=()=>start("owner",tok);
+};
+$("exitBtn").onclick=async()=>{
+  // delete everything: retained closed kills the link, records live only in page memory
+  try{await send({t:"sys",v:"closed"},true)}catch(e){}
+  await new Promise(r=>setTimeout(r,400));
+  if(mqtt)mqtt.close();
+  $("msgs").innerHTML="";chunks={};guestIn=false;
+  sessionStorage.removeItem("ownerToken");
+  $("linkbox").style.display="none";$("copyBtn").style.display="none";$("enterBtn").style.display="none";
+  $("homeText").textContent="已退出，记录已全部删除，对方已断连。再聊就新建一个。";
+  show("home");
+};
+async function doSend(){
+  const v=$("text").value.trim();if(!v||closed)return;
+  $("text").value="";addMsg(escapeHtml(v),true);
+  await sendBig({t:"text",v});
+}
+$("sendBtn").onclick=doSend;
+$("text").addEventListener("keydown",e=>{if(e.key==="Enter")doSend()});
+$("imgBtn").onclick=()=>$("file").click();
+$("file").onchange=()=>{
+  const f=$("file").files[0];if(!f)return;$("file").value="";
+  const img=new Image();
+  img.onload=async()=>{
+    const scale=Math.min(1,1280/Math.max(img.width,img.height));
+    const c=document.createElement("canvas");
+    c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);
+    c.getContext("2d").drawImage(img,0,0,c.width,c.height);
+    const url=c.toDataURL("image/jpeg",0.8);
+    addMsg('<img src="'+url+'">',true);
+    await sendBig({t:"img",v:url});
+    URL.revokeObjectURL(img.src);
+  };
+  img.src=URL.createObjectURL(f);
+};
+// entry
+const guestToken=hash.get("r");
+if(guestToken&&/^[A-Za-z0-9_-]{16,}$/.test(guestToken)){
+  start("guest",guestToken);
+}else if(sessionStorage.getItem("ownerToken")){
+  start("owner",sessionStorage.getItem("ownerToken"));
+}else{
+  show("home");
+}
+</script>
+</body>
+</html>
