@@ -75,8 +75,8 @@
 <script>
 "use strict";
 // guest links: primary mirror (domestic-accessible), backup original; both enter the same room
-const LINK_BASE="https://raw.githack.com/xiaoai-home/game/main/chat.html";
-const LINK_BASE2="https://xiaoai-home.github.io/game/chat.html";
+const LINK_BASE="https://rawcdn.githack.com/xiaoai-home/game/main/chat.html";
+const LINK_BASE2="https://raw.githack.com/xiaoai-home/game/main/chat.html";
 // ---------- minimal MQTT 3.1.1 over WebSocket ----------
 const BROKERS=["wss://broker-cn.emqx.io:8084/mqtt","wss://broker.emqx.io:8084/mqtt"];
 function encLen(n){const b=[];do{let d=n%128;n=Math.floor(n/128);if(n>0)d|=0x80;b.push(d)}while(n>0);return b}
