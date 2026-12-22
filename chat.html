@@ -4,13 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>聊天</title>
-<script>if(/[#&]r=/.test(location.hash))document.documentElement.className="pending";</script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
   html,body{height:100%}
   body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:linear-gradient(160deg,#6a5cff,#00b8d9);display:flex;flex-direction:column}
-  html.pending body{background:#fff}
-  html.pending #app{display:none}
   #app{flex:1;display:flex;flex-direction:column;max-width:640px;width:100%;margin:0 auto;padding:12px;min-height:0}
   .card{background:rgba(255,255,255,.95);border-radius:28px;padding:22px;text-align:center;margin:auto 0;box-shadow:0 10px 30px rgba(0,0,0,.18);overflow-y:auto}
   .card h1{font-size:24px;color:#333;margin-bottom:10px}
@@ -48,7 +45,8 @@
 </head>
 <body>
 <div id="app">
-  <div class="card" id="home">
+  <div class="card" id="loading"><h1>聊天</h1><p id="loadTip">连接中…</p></div>
+  <div class="card" id="home" style="display:none">
     <h1>聊天</h1>
     <p>点新建聊天，把链接发给对方，对方点开就能聊。可以同时建好几个房间，互不影响。链接打不开就发备用链接，两个进的是同一个房间。</p>
     <button class="btn" id="newBtn">新建聊天</button>
@@ -80,17 +78,18 @@
 const LINK_BASE="https://raw.githack.com/xiaoai-home/game/main/chat.html";
 const LINK_BASE2="https://xiaoai-home.github.io/game/chat.html";
 // ---------- minimal MQTT 3.1.1 over WebSocket ----------
-const BROKERS=["wss://broker.emqx.io:8084/mqtt"];
+const BROKERS=["wss://broker-cn.emqx.io:8084/mqtt","wss://broker.emqx.io:8084/mqtt"];
 function encLen(n){const b=[];do{let d=n%128;n=Math.floor(n/128);if(n>0)d|=0x80;b.push(d)}while(n>0);return b}
 function encStr(s){const e=new TextEncoder().encode(s);return[e.length>>8,e.length&255,...e]}
 function pkt(type,flags,payload){return new Uint8Array([type<<4|flags,...encLen(payload.length),...payload])}
 class Mqtt{
-  constructor(onMsg,onState){this.onMsg=onMsg;this.onState=onState;this.pid=1;this.dead=false;this.topics=[]}
+  constructor(url,onMsg,onState){this.url=url;this.onMsg=onMsg;this.onState=onState;this.pid=1;this.dead=false;this.topics=[];this.up=false}
   connect(){
-    const ws=new WebSocket(BROKERS[0],"mqtt");ws.binaryType="arraybuffer";this.ws=ws;
+    let ws;try{ws=new WebSocket(this.url,"mqtt")}catch(e){if(!this.dead)setTimeout(()=>{if(!this.dead)this.connect()},3000);return}
+    ws.binaryType="arraybuffer";this.ws=ws;
     ws.onopen=()=>{ws.send(pkt(1,0,[...encStr("MQTT"),4,2,0,50,...encStr("c"+Math.random().toString(36).slice(2,12))]))};
     ws.onmessage=ev=>{this.feed(new Uint8Array(ev.data))};
-    ws.onclose=()=>{clearInterval(this.ping);if(!this.dead){this.onState(false);setTimeout(()=>{if(!this.dead)this.connect()},2000)}};
+    ws.onclose=()=>{clearInterval(this.ping);this.up=false;if(!this.dead){this.onState(false);setTimeout(()=>{if(!this.dead)this.connect()},3000)}};
     ws.onerror=()=>{try{ws.close()}catch(e){}};
   }
   feed(buf){
@@ -100,10 +99,10 @@ class Mqtt{
       while(true){const d=buf[j++];len|=(d&127)<<shift;shift+=7;if(!(d&128))break}
       const body=buf.slice(j,j+len);i=j+len;
       if(type===2){ // CONNACK
-        this.onState(true);
+        this.up=true;this.onState(true);
         for(const t of this.topics)this.sub(t);
         clearInterval(this.ping);this.ping=setInterval(()=>{if(this.ws.readyState===1)this.ws.send(pkt(12,0,[]))},25000);
-        if(this.onReady)this.onReady();
+        if(this.onReady)this.onReady(this);
       }else if(type===3){ // PUBLISH
         const tl=(body[0]<<8)|body[1];
         const topic=new TextDecoder().decode(body.slice(2,2+tl));
@@ -141,10 +140,10 @@ const hash=new URLSearchParams(location.hash.slice(1));
 const rooms=new Map(); // owner: token -> room (many at once)
 let active=null;       // room currently on screen (owner or guest)
 let roomSeq=0;
-function show(id){for(const x of["home","chat","gone"])$(x).style.display=x===id?(x==="chat"?"flex":"block"):"none"}
+function show(id){for(const x of["loading","home","chat","gone"])$(x).style.display=x===id?(x==="chat"?"flex":"block"):"none"}
 function escapeHtml(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function roomStatus(room){
-  if(!room.connected)return "连接中…";
+  if(!room.connected)return room.connFail?"连不上，检查网络":"连接中…";
   if(room.role==="guest")return "聊天中";
   return room.guestIn?"对方已进来":"等对方进来…";
 }
@@ -193,9 +192,11 @@ function renderRooms(){
 function saveTokens(){
   try{sessionStorage.setItem("ownerTokens",JSON.stringify([...rooms.keys()]))}catch(e){}
 }
-async function send(room,obj,retain){
+async function send(room,obj,retain,only){
+  if(!obj.mid)obj.mid=Math.random().toString(36).slice(2,12);
   const payload=await encrypt(room,obj);
-  room.mqtt.pub(room.topic+"/"+(room.role==="owner"?"o":"g"),payload,!!retain);
+  const topic=room.topic+"/"+(room.role==="owner"?"o":"g");
+  for(const m of room.mqtts)if(!only||m===only)m.pub(topic,payload,!!retain);
 }
 async function sendBig(room,obj){
   const s=JSON.stringify(obj);
@@ -204,6 +205,7 @@ async function sendBig(room,obj){
   for(let i=0;i<n;i++)await send(room,{t:"chunk",id,i,n,data:s.slice(i*60000,(i+1)*60000)});
 }
 async function handle(room,obj){
+  if(obj.mid){if(room.seen.has(obj.mid))return;room.seen.add(obj.mid);if(room.seen.size>500)room.seen.clear()}
   if(obj.t==="chunk"){
     const c=room.chunks[obj.id]||(room.chunks[obj.id]={n:obj.n,parts:{},got:0});
     if(!(obj.i in c.parts)){c.parts[obj.i]=obj.data;c.got++}
@@ -214,19 +216,19 @@ async function handle(room,obj){
   if(room.role==="guest"&&obj.t==="sys"&&obj.v==="open"){room.inChat=true;revealGuest();setStatus();return}
   if(room.role==="owner"&&obj.t==="sys"&&obj.v==="hello"){
     if(!room.guestIn){room.guestIn=true;addMsg(room,{sys:"对方已进来"});renderRooms();setStatus()}
-    await send(room,{t:"sys",v:"open"},true);return;
+    await send(room,{t:"sys",v:"open"});return;
   }
   if(obj.t==="text"){if(room.role==="guest"){room.inChat=true;revealGuest()}addMsg(room,{html:escapeHtml(obj.v),me:false})}
   if(obj.t==="img"){if(room.role==="guest"){room.inChat=true;revealGuest()}addMsg(room,{html:'<img src="'+obj.v+'">',me:false})}
 }
 function revealGuest(){
-  document.documentElement.className="";
   document.title="聊天";
+  if(active&&active.role==="guest")show("chat");
 }
 function onGuestClosed(room){
   const wasInChat=room.inChat;
   room.closed=true;room.chunks={};room.msgs=[];
-  if(room.mqtt)room.mqtt.close();
+  for(const m of room.mqtts)m.close();
   if(wasInChat){
     // owner exited while guest was chatting: show only 已断连
     revealGuest();
@@ -235,31 +237,53 @@ function onGuestClosed(room){
   }else{
     // reopening a dead link: blank, nothing at all
     document.title="";
-    document.documentElement.className="";
     document.documentElement.style.background="#fff";
     document.body.style.background="#fff";
     document.body.innerHTML="";
   }
 }
 async function startRoom(role,token){
-  const room={role,token,num:role==="owner"?++roomSeq:0,msgs:[],chunks:{},guestIn:false,inChat:false,closed:false,connected:false,unread:0,key:null,topic:null,mqtt:null};
+  const room={role,token,num:role==="owner"?++roomSeq:0,msgs:[],chunks:{},seen:new Set(),guestIn:false,inChat:false,closed:false,connected:false,connFail:false,unread:0,key:null,topic:null,mqtts:[]};
   await setupCrypto(room);
   const mine=room.topic+"/"+(role==="owner"?"o":"g");
   const theirs=room.topic+"/"+(role==="owner"?"g":"o");
-  room.mqtt=new Mqtt(async(topic,payload)=>{
-    if(topic===mine||room.closed)return;
-    try{await handle(room,await decrypt(room,payload))}catch(e){}
-  },up=>{
-    room.connected=up;
-    if(role==="owner"){renderRooms();setStatus()}
-    else if(up)setStatus();
-  });
-  room.mqtt.topics=[theirs];
-  room.mqtt.onReady=async()=>{
-    if(role==="owner")await send(room,{t:"sys",v:"open"},true);
-    else await send(room,{t:"sys",v:"hello"});
-  };
-  room.mqtt.connect();
+  for(const url of BROKERS){
+    const mq=new Mqtt(url,async(topic,payload)=>{
+      if(topic===mine||room.closed)return;
+      try{await handle(room,await decrypt(room,payload))}catch(e){}
+    },()=>{
+      room.connected=room.mqtts.some(m=>m.up);
+      if(room.connected){room.connFail=false;if(!room.firstUp)room.firstUp=Date.now()}
+      if(role==="owner"){renderRooms();setStatus()}else setStatus();
+    });
+    mq.topics=[theirs];
+    mq.onReady=async m=>{
+      if(room.closed)return;
+      if(role==="owner")await send(room,{t:"sys",v:"open",mid:"open"+Math.random().toString(36).slice(2,8)},false,m);
+      else await send(room,{t:"sys",v:"hello"},false,m);
+    };
+    room.mqtts.push(mq);mq.connect();
+  }
+  setTimeout(()=>{
+    if(!room.connected&&!room.closed){
+      room.connFail=true;
+      if(role==="guest"&&!room.inChat)$("loadTip").textContent="连不上，检查网络后刷新页面";
+      renderRooms();setStatus();
+    }
+  },9000);
+  if(role==="guest"){
+    room.helloTimer=setInterval(async()=>{
+      if(room.inChat||room.closed){clearInterval(room.helloTimer);return}
+      await send(room,{t:"sys",v:"hello"});
+    },3000);
+    const blankCheck=setInterval(()=>{
+      if(room.inChat||room.closed){clearInterval(blankCheck);return}
+      if(room.firstUp&&Date.now()-room.firstUp>12000){
+        clearInterval(blankCheck);clearInterval(room.helloTimer);
+        onGuestClosed(room); // nobody answered: dead link, blank like 2nd visit
+      }
+    },1000);
+  }
   return room;
 }
 function openRoom(room){
@@ -270,10 +294,10 @@ function openRoom(room){
   show("chat");renderMsgs(room);setStatus();renderRooms();
 }
 async function exitRoom(room){
-  // delete everything for this room only: retained closed kills its link, records live only in page memory
-  try{await send(room,{t:"sys",v:"closed"},true)}catch(e){}
-  await new Promise(r=>setTimeout(r,400));
-  if(room.mqtt)room.mqtt.close();
+  // delete everything for this room only; records live only in page memory
+  try{await send(room,{t:"sys",v:"closed"})}catch(e){}
+  await new Promise(r=>setTimeout(r,600));
+  for(const m of room.mqtts)m.close();
   room.msgs=[];room.chunks={};
   rooms.delete(room.token);saveTokens();
   if(active===room){active=null;show("home")}
@@ -317,7 +341,9 @@ $("file").onchange=()=>{
   img.src=URL.createObjectURL(f);
 };
 // entry
+window.addEventListener("error",e=>{const t=$("loadTip");if(t&&$("loading").style.display!=="none")t.textContent="打开出错，换个浏览器试试"});
 (async()=>{
+  if(!window.crypto||!crypto.subtle){$("loadTip").textContent="浏览器不支持，换个浏览器打开";return}
   const guestToken=hash.get("r");
   if(guestToken&&/^[A-Za-z0-9_-]{16,}$/.test(guestToken)){
     const room=await startRoom("guest",guestToken);
@@ -325,9 +351,9 @@ $("file").onchange=()=>{
     $("backBtn").style.display="none";
     $("exitBtn").style.display="none";
     $("linkbar").style.display="none";
-    show("chat");renderMsgs(room);setStatus();
-    // page stays blank (html.pending) until the room confirms it is open;
-    // a dead link gets the retained closed marker and stays blank
+    renderMsgs(room);setStatus();
+    // loading card is already on screen; chat shows when the room confirms open,
+    // a dead link gets no answer and turns blank
   }else{
     show("home");
     let saved=[];
